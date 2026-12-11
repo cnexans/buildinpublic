@@ -135,41 +135,71 @@ async function queryHogQL(projectId: number, query: string) {
   });
 }
 
-type DomainStats = {
-  domain: string;
-  pageviews: number;
-  sessions: number;
-  visitors: number;
-};
+// Unique sessions and visitors can't be added up: someone who visits on 5
+// days is 1 visitor in the month, not 5. So PostHog does the distinct counts
+// for every grouping the dashboard shows, and this code only adds up counts
+// from different PostHog projects (whose visitors are separate anyway).
+type RowKind = "day_proj" | "proj" | "day" | "total" | "recent";
+// kind, day, project, pageviews, sessions, visitors, domains (comma-separated)
+type RawRow = [RowKind, string, string, number, number, number, string];
 
-type RawDomainDailyRow = [string, string, number, number, number]; // day, domain, pvs, sess, vis
+function sqlString(s: string) {
+  return `'${s.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+}
+
+// The project mapping has to run inside the query so visitors can be
+// deduplicated per project; JS regexes become re2 patterns for match().
+function projectExpression(domain: string) {
+  const branches = PROJECT_MAPPINGS.flatMap((m) =>
+    m.patterns.map((p) => {
+      const re2 = (p.flags.includes("i") ? "(?i)" : "") + p.source;
+      return `match(${domain}, ${sqlString(re2)}), ${sqlString(m.name)}`;
+    })
+  );
+  return `multiIf(${branches.join(", ")}, ${sqlString(OTRAS_APLICACIONES)})`;
+}
 
 async function fetchProjectData(projectId: number) {
   const { date_from } = getDateRange();
 
-  // Single query: daily stats per domain — derives both totals and trends.
-  // The /query API returns only 100 rows unless the query sets a LIMIT, and
-  // 30 days x N domains easily exceeds that (the newest days were being cut).
-  // No upper date bound: '<= YYYY-MM-DD' meant midnight, which dropped today.
+  // No upper date bound like '<= YYYY-MM-DD': that means midnight and drops today.
+  const base = `(
+    SELECT
+      toDate(timestamp) AS day,
+      domain(properties.$current_url) AS dom,
+      ${projectExpression("dom")} AS proj,
+      properties.$session_id AS session_id,
+      person_id
+    FROM events
+    WHERE event = '$pageview'
+      AND timestamp >= '${date_from}'
+      AND timestamp <= now()
+      AND properties.$current_url IS NOT NULL
+      AND dom != ''
+  )`;
+  const measures = `count() AS pvs, uniqExact(session_id) AS sess, uniqExact(person_id) AS vis`;
+
+  // The /query API returns only 100 rows unless the outer query sets a LIMIT.
+  // UNION ALL takes column names from the first SELECT; the others must not
+  // alias anything as `day`, or it would shadow the column in their WHERE.
   const result = await queryHogQL(
     projectId,
-    `SELECT
-       toDate(timestamp) as day,
-       domain(properties.$current_url) as dom,
-       count() as pvs,
-       count(DISTINCT properties.$session_id) as sess,
-       count(DISTINCT distinct_id) as vis
-     FROM events
-     WHERE event = '$pageview'
-       AND timestamp >= '${date_from}'
-       AND timestamp <= now()
-       AND properties.$current_url IS NOT NULL
-     GROUP BY day, dom
-     ORDER BY day ASC
+    `SELECT * FROM (
+       SELECT 'day_proj' AS kind, day, proj, ${measures}, '' AS doms FROM ${base} GROUP BY day, proj
+       UNION ALL
+       SELECT 'proj' AS kind, toDate('1970-01-01') AS no_day, proj, ${measures}, arrayStringConcat(groupUniqArray(dom), ',') AS doms FROM ${base} GROUP BY proj
+       UNION ALL
+       SELECT 'day' AS kind, day, '' AS proj, ${measures}, '' AS doms FROM ${base} GROUP BY day
+       UNION ALL
+       SELECT 'total' AS kind, toDate('1970-01-01') AS no_day, '' AS proj, ${measures}, '' AS doms FROM ${base}
+       UNION ALL
+       SELECT 'recent' AS kind, toDate('1970-01-01') AS no_day, '' AS proj, ${measures}, '' AS doms FROM ${base} WHERE day >= today() - 2
+     )
+     ORDER BY kind, day, proj
      LIMIT 50000`
   );
 
-  const rows: RawDomainDailyRow[] = result?.results ?? [];
+  const rows: RawRow[] = result?.results ?? [];
   return { rows };
 }
 
@@ -183,98 +213,88 @@ function trendMapToPoints(map: Map<string, number>): DailyPoint[] {
     .map(([date, value]) => ({ date, value }));
 }
 
-function resolveProject(domain: string): ProjectMapping | null {
-  for (const mapping of PROJECT_MAPPINGS) {
-    if (mapping.patterns.some((p) => p.test(domain))) {
-      return mapping;
-    }
-  }
-  return null;
+function mappingFor(name: string): ProjectMapping | undefined {
+  return (
+    PROJECT_MAPPINGS.find((m) => m.name === name && m.url) ??
+    PROJECT_MAPPINGS.find((m) => m.name === name)
+  );
 }
 
-type ProjectAccumulator = {
-  name: string;
-  url?: string;
-  private?: boolean;
-  color: string;
-  pageviews: number;
-  sessions: number;
-  visitors: number;
-  domains: string[];
-  pvMap: Map<string, number>;
-  sessMap: Map<string, number>;
-  visMap: Map<string, number>;
-};
+type Counts = { pageviews: number; sessions: number; visitors: number };
+type Trends = { pv: Map<string, number>; sess: Map<string, number>; vis: Map<string, number> };
 
-function processAllRows(allRows: RawDomainDailyRow[]): {
-  projects: ProjectStats[];
-  pageviewsTrend: DailyPoint[];
-  sessionsTrend: DailyPoint[];
-  visitorsTrend: DailyPoint[];
-} {
-  const projectMap = new Map<string, ProjectAccumulator>();
-  const globalPvMap = new Map<string, number>();
-  const globalSessMap = new Map<string, number>();
-  const globalVisMap = new Map<string, number>();
+const emptyCounts = (): Counts => ({ pageviews: 0, sessions: 0, visitors: 0 });
+const emptyTrends = (): Trends => ({ pv: new Map(), sess: new Map(), vis: new Map() });
 
-  for (const [day, dom, pvs, sess, vis] of allRows) {
-    if (!dom || dom.trim() === "") continue;
+function addCounts(c: Counts, pvs: number, sess: number, vis: number) {
+  c.pageviews += pvs;
+  c.sessions += sess;
+  c.visitors += vis;
+}
 
-    const mapping = resolveProject(dom);
-    const name = mapping?.name ?? OTRAS_APLICACIONES;
+function addTrends(t: Trends, day: string, pvs: number, sess: number, vis: number) {
+  addToTrendMap(t.pv, day, pvs);
+  addToTrendMap(t.sess, day, sess);
+  addToTrendMap(t.vis, day, vis);
+}
 
-    // Global trends
-    addToTrendMap(globalPvMap, day, pvs);
-    addToTrendMap(globalSessMap, day, sess);
-    addToTrendMap(globalVisMap, day, vis);
+function processAllRows(allRows: RawRow[]) {
+  const projectCounts = new Map<string, Counts & { domains: string[] }>();
+  const projectTrends = new Map<string, Trends>();
+  const globalTrends = emptyTrends();
+  const total = emptyCounts();
+  const recent = emptyCounts();
 
-    // Per-project accumulation
-    const existing = projectMap.get(name);
-    if (existing) {
-      existing.pageviews += pvs;
-      existing.sessions += sess;
-      existing.visitors += vis;
-      if (!existing.domains.includes(dom)) existing.domains.push(dom);
-      addToTrendMap(existing.pvMap, day, pvs);
-      addToTrendMap(existing.sessMap, day, sess);
-      addToTrendMap(existing.visMap, day, vis);
-    } else {
-      const pvMap = new Map<string, number>();
-      const sessMap = new Map<string, number>();
-      const visMap = new Map<string, number>();
-      addToTrendMap(pvMap, day, pvs);
-      addToTrendMap(sessMap, day, sess);
-      addToTrendMap(visMap, day, vis);
-      projectMap.set(name, {
+  for (const [kind, day, proj, pvs, sess, vis, doms] of allRows) {
+    switch (kind) {
+      case "day_proj": {
+        if (!projectTrends.has(proj)) projectTrends.set(proj, emptyTrends());
+        addTrends(projectTrends.get(proj)!, day, pvs, sess, vis);
+        break;
+      }
+      case "proj": {
+        if (!projectCounts.has(proj)) projectCounts.set(proj, { ...emptyCounts(), domains: [] });
+        const p = projectCounts.get(proj)!;
+        addCounts(p, pvs, sess, vis);
+        for (const d of doms.split(",")) if (d && !p.domains.includes(d)) p.domains.push(d);
+        break;
+      }
+      case "day":
+        addTrends(globalTrends, day, pvs, sess, vis);
+        break;
+      case "total":
+        addCounts(total, pvs, sess, vis);
+        break;
+      case "recent":
+        addCounts(recent, pvs, sess, vis);
+        break;
+    }
+  }
+
+  const projects: ProjectStats[] = Array.from(projectCounts.entries())
+    .map(([name, counts]) => {
+      const mapping = mappingFor(name);
+      const trends = projectTrends.get(name) ?? emptyTrends();
+      return {
         name,
         url: mapping?.url,
         private: mapping?.private,
-        color: mapping?.color ?? "#6B7280", // gray for "Otras aplicaciones"
-        pageviews: pvs,
-        sessions: sess,
-        visitors: vis,
-        domains: [dom],
-        pvMap,
-        sessMap,
-        visMap,
-      });
-    }
-  }
-
-  const projects: ProjectStats[] = Array.from(projectMap.values())
-    .sort((a, b) => b.pageviews - a.pageviews)
-    .map(({ pvMap, sessMap, visMap, ...rest }) => ({
-      ...rest,
-      pvTrend: trendMapToPoints(pvMap),
-      sessTrend: trendMapToPoints(sessMap),
-      visTrend: trendMapToPoints(visMap),
-    }));
+        color: mapping?.color ?? "#6B7280",
+        ...counts,
+        pvTrend: trendMapToPoints(trends.pv),
+        sessTrend: trendMapToPoints(trends.sess),
+        visTrend: trendMapToPoints(trends.vis),
+      };
+    })
+    .sort((a, b) => b.pageviews - a.pageviews);
 
   return {
     projects,
-    pageviewsTrend: trendMapToPoints(globalPvMap),
-    sessionsTrend: trendMapToPoints(globalSessMap),
-    visitorsTrend: trendMapToPoints(globalVisMap),
+    total,
+    recent,
+    pageviewsTrend: trendMapToPoints(globalTrends.pv),
+    sessionsTrend: trendMapToPoints(globalTrends.sess),
+    visitorsTrend: trendMapToPoints(globalTrends.vis),
   };
 }
 
@@ -290,28 +310,18 @@ export async function fetchAggregatedMetrics(): Promise<AggregatedMetrics> {
     throw new Error(`All PostHog requests failed: ${errors}`);
   }
 
-  const allRows: RawDomainDailyRow[] = fulfilled.flatMap((r) => r.value.rows);
+  const allRows: RawRow[] = fulfilled.flatMap((r) => r.value.rows);
 
-  const { projects: topProjects, pageviewsTrend, sessionsTrend, visitorsTrend } = processAllRows(allRows);
-
-  const totalPageviews = topProjects.reduce((s, p) => s + p.pageviews, 0);
-  const totalSessions = topProjects.reduce((s, p) => s + p.sessions, 0);
-  const totalVisitors = topProjects.reduce((s, p) => s + p.visitors, 0);
-
-  const sumLast3 = (trend: DailyPoint[]) =>
-    trend.slice(-3).reduce((s, p) => s + p.value, 0);
-
-  const recentPageviews = sumLast3(pageviewsTrend);
-  const recentSessions = sumLast3(sessionsTrend);
-  const recentVisitors = sumLast3(visitorsTrend);
+  const { projects: topProjects, total, recent, pageviewsTrend, sessionsTrend, visitorsTrend } =
+    processAllRows(allRows);
 
   return {
-    totalPageviews,
-    totalSessions,
-    totalVisitors,
-    recentPageviews,
-    recentSessions,
-    recentVisitors,
+    totalPageviews: total.pageviews,
+    totalSessions: total.sessions,
+    totalVisitors: total.visitors,
+    recentPageviews: recent.pageviews,
+    recentSessions: recent.sessions,
+    recentVisitors: recent.visitors,
     pageviewsTrend,
     sessionsTrend,
     visitorsTrend,
