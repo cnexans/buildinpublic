@@ -33,6 +33,12 @@ export const PROJECT_MAPPINGS: ProjectMapping[] = [
     patterns: [/gananciasfacil/i, /impuesti\.to/i],
     color: "#059669",
   },
+  {
+    name: "Mochila",
+    url: "https://mochila.page",
+    patterns: [/mochila\.page/i],
+    color: "#7A3CFF",
+  },
   // Private domains configured via PRIVATE_DOMAIN_PATTERNS env var
   // (comma-separated patterns, e.g. "myapp,secret-project")
   ...(process.env.PRIVATE_DOMAIN_PATTERNS

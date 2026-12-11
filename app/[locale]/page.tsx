@@ -54,10 +54,11 @@ export default async function Home({
 
         {/* Project Cards */}
         <section>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             {[
               { name: "Planify.la", description: t("projects.planify.description"), url: "https://planify.la", color: "#2563EB" },
               { name: "Impuesti.to", description: t("projects.impuestito.description"), url: "https://impuesti.to", color: "#059669" },
+              { name: "Mochila", description: t("projects.mochila.description"), url: "https://mochila.page", color: "#7A3CFF" },
               { name: "Codex", description: t("projects.libro.description"), url: "https://codex.cnexans.com", color: "#0891B2" },
             ].map(({ name, description, url, color }) => (
               <a
