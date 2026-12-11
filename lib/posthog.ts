@@ -145,9 +145,12 @@ type DomainStats = {
 type RawDomainDailyRow = [string, string, number, number, number]; // day, domain, pvs, sess, vis
 
 async function fetchProjectData(projectId: number) {
-  const { date_from, date_to } = getDateRange();
+  const { date_from } = getDateRange();
 
-  // Single query: daily stats per domain — derives both totals and trends
+  // Single query: daily stats per domain — derives both totals and trends.
+  // The /query API returns only 100 rows unless the query sets a LIMIT, and
+  // 30 days x N domains easily exceeds that (the newest days were being cut).
+  // No upper date bound: '<= YYYY-MM-DD' meant midnight, which dropped today.
   const result = await queryHogQL(
     projectId,
     `SELECT
@@ -159,10 +162,11 @@ async function fetchProjectData(projectId: number) {
      FROM events
      WHERE event = '$pageview'
        AND timestamp >= '${date_from}'
-       AND timestamp <= '${date_to}'
+       AND timestamp <= now()
        AND properties.$current_url IS NOT NULL
      GROUP BY day, dom
-     ORDER BY day ASC`
+     ORDER BY day ASC
+     LIMIT 50000`
   );
 
   const rows: RawDomainDailyRow[] = result?.results ?? [];
