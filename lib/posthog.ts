@@ -1,3 +1,7 @@
+import { RANGE_BUCKETS, RANGE_KEYS, type Bucket, type RangeKey } from "./ranges";
+
+export type { Bucket, RangeKey } from "./ranges";
+
 const POSTHOG_HOST = process.env.POSTHOG_HOST || "https://us.posthog.com";
 const POSTHOG_API_KEY = process.env.POSTHOG_API_KEY!;
 
@@ -66,7 +70,16 @@ export const PROJECT_MAPPINGS: ProjectMapping[] = [
   },
 ];
 
-export type DailyPoint = { date: string; value: number };
+// Where each range starts. Weeks start on Monday, and weekly ranges start on
+// a Monday so the first bucket is a full week.
+const RANGE_STARTS: Record<RangeKey, string> = {
+  "30d": "today() - 29",
+  "3m": "toStartOfWeek(today() - 90, 1)",
+  "6m": "toStartOfWeek(today() - 181, 1)",
+};
+
+// `date` is the first day of the bucket (the day, or the Monday of the week).
+export type TrendPoint = { date: string; value: number };
 
 export type ProjectStats = {
   name: string;
@@ -75,25 +88,27 @@ export type ProjectStats = {
   color: string;
   pageviews: number;
   sessions: number;
+  // Unique users (PostHog persons) over the whole range.
   visitors: number;
   domains: string[];
-  pvTrend: DailyPoint[];
-  sessTrend: DailyPoint[];
-  visTrend: DailyPoint[];
+  pvTrend: TrendPoint[];
+  sessTrend: TrendPoint[];
+  visTrend: TrendPoint[];
 };
 
-export type AggregatedMetrics = {
+export type RangeMetrics = {
+  bucket: Bucket;
   totalPageviews: number;
   totalSessions: number;
   totalVisitors: number;
-  recentPageviews: number;
-  recentSessions: number;
-  recentVisitors: number;
-  pageviewsTrend: DailyPoint[];
-  sessionsTrend: DailyPoint[];
-  visitorsTrend: DailyPoint[];
+  pageviewsTrend: TrendPoint[];
+  sessionsTrend: TrendPoint[];
+  visitorsTrend: TrendPoint[];
   topProjects: ProjectStats[];
-  allProjects: string[];
+};
+
+export type AggregatedMetrics = {
+  ranges: Record<RangeKey, RangeMetrics>;
   fetchedAt: string;
 };
 
@@ -113,16 +128,6 @@ async function posthogFetch(path: string, options?: RequestInit) {
   return res.json();
 }
 
-function getDateRange() {
-  const to = new Date();
-  const from = new Date();
-  from.setDate(from.getDate() - 30);
-  return {
-    date_from: from.toISOString().split("T")[0],
-    date_to: to.toISOString().split("T")[0],
-  };
-}
-
 async function queryHogQL(projectId: number, query: string) {
   return posthogFetch(`/api/projects/${projectId}/query`, {
     method: "POST",
@@ -135,19 +140,19 @@ async function queryHogQL(projectId: number, query: string) {
   });
 }
 
-// Unique sessions and visitors can't be added up: someone who visits on 5
-// days is 1 visitor in the month, not 5. So PostHog does the distinct counts
-// for every grouping the dashboard shows, and this code only adds up counts
-// from different PostHog projects (whose visitors are separate anyway).
-type RowKind = "day_proj" | "proj" | "day" | "total" | "recent";
-// kind, day, project, pageviews, sessions, visitors, domains (comma-separated)
+// Unique sessions and users can't be added up: someone who visits on 5 days
+// is 1 user in the range, not 5. So PostHog does the distinct counts for every
+// grouping the dashboard shows, and this code only adds up counts from
+// different PostHog projects (whose users are separate anyway).
+type RowKind = "bucket_proj" | "proj" | "bucket" | "total";
+// kind, bucket start, project, pageviews, sessions, users, domains (comma-separated)
 type RawRow = [RowKind, string, string, number, number, number, string];
 
 function sqlString(s: string) {
   return `'${s.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
 }
 
-// The project mapping has to run inside the query so visitors can be
+// The project mapping has to run inside the query so users can be
 // deduplicated per project; JS regexes become re2 patterns for match().
 function projectExpression(domain: string) {
   const branches = PROJECT_MAPPINGS.flatMap((m) =>
@@ -159,20 +164,21 @@ function projectExpression(domain: string) {
   return `multiIf(${branches.join(", ")}, ${sqlString(OTRAS_APLICACIONES)})`;
 }
 
-async function fetchProjectData(projectId: number) {
-  const { date_from } = getDateRange();
+async function fetchRangeRows(projectId: number, range: RangeKey): Promise<RawRow[]> {
+  const bucket = RANGE_BUCKETS[range];
+  const start = RANGE_STARTS[range];
+  const bucketExpr = bucket === "day" ? "toDate(timestamp)" : "toStartOfWeek(timestamp, 1)";
 
-  // No upper date bound like '<= YYYY-MM-DD': that means midnight and drops today.
   const base = `(
     SELECT
-      toDate(timestamp) AS day,
+      ${bucketExpr} AS bucket,
       domain(properties.$current_url) AS dom,
       ${projectExpression("dom")} AS proj,
       properties.$session_id AS session_id,
       person_id
     FROM events
     WHERE event = '$pageview'
-      AND timestamp >= '${date_from}'
+      AND timestamp >= ${start}
       AND timestamp <= now()
       AND properties.$current_url IS NOT NULL
       AND dom != ''
@@ -181,36 +187,33 @@ async function fetchProjectData(projectId: number) {
 
   // The /query API returns only 100 rows unless the outer query sets a LIMIT.
   // UNION ALL takes column names from the first SELECT; the others must not
-  // alias anything as `day`, or it would shadow the column in their WHERE.
+  // alias anything as `bucket`, or it would shadow the column in their WHERE.
   const result = await queryHogQL(
     projectId,
     `SELECT * FROM (
-       SELECT 'day_proj' AS kind, day, proj, ${measures}, '' AS doms FROM ${base} GROUP BY day, proj
+       SELECT 'bucket_proj' AS kind, bucket, proj, ${measures}, '' AS doms FROM ${base} GROUP BY bucket, proj
        UNION ALL
-       SELECT 'proj' AS kind, toDate('1970-01-01') AS no_day, proj, ${measures}, arrayStringConcat(groupUniqArray(dom), ',') AS doms FROM ${base} GROUP BY proj
+       SELECT 'proj' AS kind, toDate('1970-01-01') AS no_bucket, proj, ${measures}, arrayStringConcat(groupUniqArray(dom), ',') AS doms FROM ${base} GROUP BY proj
        UNION ALL
-       SELECT 'day' AS kind, day, '' AS proj, ${measures}, '' AS doms FROM ${base} GROUP BY day
+       SELECT 'bucket' AS kind, bucket, '' AS proj, ${measures}, '' AS doms FROM ${base} GROUP BY bucket
        UNION ALL
-       SELECT 'total' AS kind, toDate('1970-01-01') AS no_day, '' AS proj, ${measures}, '' AS doms FROM ${base}
-       UNION ALL
-       SELECT 'recent' AS kind, toDate('1970-01-01') AS no_day, '' AS proj, ${measures}, '' AS doms FROM ${base} WHERE day >= today() - 2
+       SELECT 'total' AS kind, toDate('1970-01-01') AS no_bucket, '' AS proj, ${measures}, '' AS doms FROM ${base}
      )
-     ORDER BY kind, day, proj
+     ORDER BY kind, bucket, proj
      LIMIT 50000`
   );
 
-  const rows: RawRow[] = result?.results ?? [];
-  return { rows };
+  return result?.results ?? [];
 }
 
-function addToTrendMap(map: Map<string, number>, date: string, value: number) {
-  map.set(date, (map.get(date) ?? 0) + value);
-}
-
-function trendMapToPoints(map: Map<string, number>): DailyPoint[] {
-  return Array.from(map.entries())
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([date, value]) => ({ date, value }));
+// One query per range, run one after another so a project never has more
+// than one query in flight (PostHog limits concurrent queries per project).
+async function fetchProjectData(projectId: number) {
+  const byRange = {} as Record<RangeKey, RawRow[]>;
+  for (const range of RANGE_KEYS) {
+    byRange[range] = await fetchRangeRows(projectId, range);
+  }
+  return byRange;
 }
 
 function mappingFor(name: string): ProjectMapping | undefined {
@@ -232,24 +235,33 @@ function addCounts(c: Counts, pvs: number, sess: number, vis: number) {
   c.visitors += vis;
 }
 
-function addTrends(t: Trends, day: string, pvs: number, sess: number, vis: number) {
-  addToTrendMap(t.pv, day, pvs);
-  addToTrendMap(t.sess, day, sess);
-  addToTrendMap(t.vis, day, vis);
+function addToMap(map: Map<string, number>, key: string, value: number) {
+  map.set(key, (map.get(key) ?? 0) + value);
 }
 
-function processAllRows(allRows: RawRow[]) {
+function addTrends(t: Trends, bucket: string, pvs: number, sess: number, vis: number) {
+  addToMap(t.pv, bucket, pvs);
+  addToMap(t.sess, bucket, sess);
+  addToMap(t.vis, bucket, vis);
+}
+
+// Every series uses the same axis, with 0 where a project had no traffic,
+// so series can be added up point by point and lines don't skip empty days.
+function toPoints(map: Map<string, number>, axis: string[]): TrendPoint[] {
+  return axis.map((date) => ({ date, value: map.get(date) ?? 0 }));
+}
+
+function buildRange(range: RangeKey, rows: RawRow[]): RangeMetrics {
   const projectCounts = new Map<string, Counts & { domains: string[] }>();
   const projectTrends = new Map<string, Trends>();
   const globalTrends = emptyTrends();
   const total = emptyCounts();
-  const recent = emptyCounts();
 
-  for (const [kind, day, proj, pvs, sess, vis, doms] of allRows) {
+  for (const [kind, bucket, proj, pvs, sess, vis, doms] of rows) {
     switch (kind) {
-      case "day_proj": {
+      case "bucket_proj": {
         if (!projectTrends.has(proj)) projectTrends.set(proj, emptyTrends());
-        addTrends(projectTrends.get(proj)!, day, pvs, sess, vis);
+        addTrends(projectTrends.get(proj)!, bucket, pvs, sess, vis);
         break;
       }
       case "proj": {
@@ -259,19 +271,18 @@ function processAllRows(allRows: RawRow[]) {
         for (const d of doms.split(",")) if (d && !p.domains.includes(d)) p.domains.push(d);
         break;
       }
-      case "day":
-        addTrends(globalTrends, day, pvs, sess, vis);
+      case "bucket":
+        addTrends(globalTrends, bucket, pvs, sess, vis);
         break;
       case "total":
         addCounts(total, pvs, sess, vis);
         break;
-      case "recent":
-        addCounts(recent, pvs, sess, vis);
-        break;
     }
   }
 
-  const projects: ProjectStats[] = Array.from(projectCounts.entries())
+  const axis = Array.from(globalTrends.pv.keys()).sort();
+
+  const topProjects: ProjectStats[] = Array.from(projectCounts.entries())
     .map(([name, counts]) => {
       const mapping = mappingFor(name);
       const trends = projectTrends.get(name) ?? emptyTrends();
@@ -281,20 +292,22 @@ function processAllRows(allRows: RawRow[]) {
         private: mapping?.private,
         color: mapping?.color ?? "#6B7280",
         ...counts,
-        pvTrend: trendMapToPoints(trends.pv),
-        sessTrend: trendMapToPoints(trends.sess),
-        visTrend: trendMapToPoints(trends.vis),
+        pvTrend: toPoints(trends.pv, axis),
+        sessTrend: toPoints(trends.sess, axis),
+        visTrend: toPoints(trends.vis, axis),
       };
     })
     .sort((a, b) => b.pageviews - a.pageviews);
 
   return {
-    projects,
-    total,
-    recent,
-    pageviewsTrend: trendMapToPoints(globalTrends.pv),
-    sessionsTrend: trendMapToPoints(globalTrends.sess),
-    visitorsTrend: trendMapToPoints(globalTrends.vis),
+    bucket: RANGE_BUCKETS[range],
+    totalPageviews: total.pageviews,
+    totalSessions: total.sessions,
+    totalVisitors: total.visitors,
+    pageviewsTrend: toPoints(globalTrends.pv, axis),
+    sessionsTrend: toPoints(globalTrends.sess, axis),
+    visitorsTrend: toPoints(globalTrends.vis, axis),
+    topProjects,
   };
 }
 
@@ -310,23 +323,10 @@ export async function fetchAggregatedMetrics(): Promise<AggregatedMetrics> {
     throw new Error(`All PostHog requests failed: ${errors}`);
   }
 
-  const allRows: RawRow[] = fulfilled.flatMap((r) => r.value.rows);
+  const ranges = {} as Record<RangeKey, RangeMetrics>;
+  for (const range of RANGE_KEYS) {
+    ranges[range] = buildRange(range, fulfilled.flatMap((r) => r.value[range]));
+  }
 
-  const { projects: topProjects, total, recent, pageviewsTrend, sessionsTrend, visitorsTrend } =
-    processAllRows(allRows);
-
-  return {
-    totalPageviews: total.pageviews,
-    totalSessions: total.sessions,
-    totalVisitors: total.visitors,
-    recentPageviews: recent.pageviews,
-    recentSessions: recent.sessions,
-    recentVisitors: recent.visitors,
-    pageviewsTrend,
-    sessionsTrend,
-    visitorsTrend,
-    topProjects,
-    allProjects: topProjects.map((p) => p.name),
-    fetchedAt: new Date().toISOString(),
-  };
+  return { ranges, fetchedAt: new Date().toISOString() };
 }

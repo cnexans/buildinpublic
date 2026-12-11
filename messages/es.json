@@ -12,27 +12,47 @@
   },
   "kpi": {
     "pageviews": "Pageviews",
-    "uniqueVisitors": "Visitantes Únicos",
-    "sessions": "Sesiones",
-    "last3Days": "Últimos 3 días",
-    "last30Days": "Últimos 30 días"
+    "uniqueVisitors": "Usuarios únicos",
+    "sessions": "Sesiones"
   },
   "dashboard": {
     "projectsSelected": "{count} proyecto seleccionado",
     "projectsSelectedPlural": "{count} proyectos seleccionados",
     "topProjects": "Top Proyectos",
-    "topProjectsDescription": "Tráfico en los últimos 30 días",
+    "topProjectsDescription": "Tráfico en los {range}",
     "noProjectData": "No hay datos de proyectos disponibles.",
     "views": "vistas",
     "sessionsLabel": "sesiones",
-    "visitors": "visitas",
+    "visitors": "usuarios únicos",
     "pageviewsChart": "Pageviews",
-    "pageviewsChartDescription": "Pageviews diarios (30 días)",
     "sessionsChart": "Sesiones",
-    "sessionsChartDescription": "Sesiones diarias (30 días)",
-    "visitorsChart": "Visitantes",
-    "visitorsChartDescription": "Visitantes únicos diarios (30 días)",
-    "noData": "Sin datos"
+    "visitorsChart": "Usuarios únicos",
+    "noData": "Sin datos",
+    "chartDescription": "Por {bucket}, {range}",
+    "weekOf": "Semana del {date}",
+    "inProgress": "en curso"
+  },
+  "range": {
+    "label": "Período",
+    "30d": {
+      "short": "30 días",
+      "long": "Últimos 30 días",
+      "inline": "últimos 30 días"
+    },
+    "3m": {
+      "short": "3 meses",
+      "long": "Últimos 3 meses",
+      "inline": "últimos 3 meses"
+    },
+    "6m": {
+      "short": "6 meses",
+      "long": "Últimos 6 meses",
+      "inline": "últimos 6 meses"
+    }
+  },
+  "bucket": {
+    "day": "día",
+    "week": "semana"
   },
   "filter": {
     "allProjects": "Todos los proyectos",

@@ -17,7 +17,7 @@ test.describe("Dashboard", () => {
 
     // 3 KPI cards are present
     await expect(page.getByText("Pageviews")).toBeVisible();
-    await expect(page.getByText("Visitantes Únicos")).toBeVisible();
+    await expect(page.getByText("Usuarios únicos").first()).toBeVisible();
     await expect(page.getByText("Sesiones")).toBeVisible();
 
     // Project filter is present

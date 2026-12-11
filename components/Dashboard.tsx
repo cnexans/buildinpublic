@@ -22,11 +22,16 @@ import {
   type ChartConfig,
 } from "@/components/ui/chart";
 import { ProjectFilter } from "@/components/DomainFilter";
-import type { AggregatedMetrics, ProjectStats } from "@/lib/posthog";
+import { RangeSelector } from "@/components/RangeSelector";
+import type { AggregatedMetrics, Bucket, ProjectStats, TrendPoint } from "@/lib/posthog";
+import { DEFAULT_RANGE, type RangeKey } from "@/lib/ranges";
 import { useTranslations, useLocale } from "next-intl";
 
 function formatDate(dateStr: string, locale: string) {
-  const d = new Date(dateStr);
+  // "YYYY-MM-DD" parses as UTC midnight, which is the previous day west of
+  // UTC; build the date in local time instead.
+  const [y, m, day] = dateStr.split("-").map(Number);
+  const d = new Date(y, m - 1, day);
   return d.toLocaleDateString(locale === "es" ? "es-ES" : "en-US", { day: "numeric", month: "short" });
 }
 
@@ -36,49 +41,59 @@ type DashboardProps = {
 
 export function Dashboard({ metrics }: DashboardProps) {
   const [selectedProjects, setSelectedProjects] = React.useState<string[]>([]);
+  const [range, setRange] = React.useState<RangeKey>(DEFAULT_RANGE);
   const t = useTranslations();
   const locale = useLocale();
 
+  const current = metrics.ranges[range];
   const allSelected = selectedProjects.length === 0;
-  const topProjects = metrics.topProjects ?? [];
+  const topProjects = current.topProjects;
+
+  // The filter lists every project seen in any range, so switching ranges
+  // never hides a project from the list.
+  const filterProjects = React.useMemo(() => {
+    const seen = new Map<string, ProjectStats>();
+    for (const r of Object.values(metrics.ranges))
+      for (const p of r.topProjects) if (!seen.has(p.name)) seen.set(p.name, p);
+    return Array.from(seen.values());
+  }, [metrics]);
 
   const filteredProjects: ProjectStats[] = allSelected
     ? topProjects
     : topProjects.filter((p) => selectedProjects.includes(p.name));
 
-  const kpiPageviews = allSelected
-    ? (metrics.recentPageviews ?? 0)
-    : filteredProjects.reduce((s, p) => s + p.pageviews, 0);
-  const kpiVisitors = allSelected
-    ? (metrics.recentVisitors ?? 0)
-    : filteredProjects.reduce((s, p) => s + p.visitors, 0);
-  const kpiSessions = allSelected
-    ? (metrics.recentSessions ?? 0)
-    : filteredProjects.reduce((s, p) => s + p.sessions, 0);
+  const sum = (pick: (p: ProjectStats) => number) =>
+    filteredProjects.reduce((s, p) => s + pick(p), 0);
 
-  const pageviewsTrend = allSelected
-    ? (metrics.pageviewsTrend ?? [])
-    : filteredProjects.reduce<{ date: string; value: number }[]>((acc, p) => {
-        const map = new Map(acc.map((d) => [d.date, d.value]));
-        for (const pt of p.pvTrend) map.set(pt.date, (map.get(pt.date) ?? 0) + pt.value);
-        return Array.from(map.entries()).sort(([a], [b]) => a.localeCompare(b)).map(([date, value]) => ({ date, value }));
-      }, []);
+  const kpiPageviews = allSelected ? current.totalPageviews : sum((p) => p.pageviews);
+  const kpiVisitors = allSelected ? current.totalVisitors : sum((p) => p.visitors);
+  const kpiSessions = allSelected ? current.totalSessions : sum((p) => p.sessions);
 
-  const sessionsTrend = allSelected
-    ? (metrics.sessionsTrend ?? [])
-    : filteredProjects.reduce<{ date: string; value: number }[]>((acc, p) => {
-        const map = new Map(acc.map((d) => [d.date, d.value]));
-        for (const pt of p.sessTrend) map.set(pt.date, (map.get(pt.date) ?? 0) + pt.value);
-        return Array.from(map.entries()).sort(([a], [b]) => a.localeCompare(b)).map(([date, value]) => ({ date, value }));
-      }, []);
+  // Project series share one axis, so they add up point by point.
+  const sumTrends = (pick: (p: ProjectStats) => TrendPoint[]): TrendPoint[] => {
+    const base = current.pageviewsTrend.map((pt) => ({ date: pt.date, value: 0 }));
+    for (const p of filteredProjects) pick(p).forEach((pt, i) => (base[i].value += pt.value));
+    return base;
+  };
 
-  const visitorsTrend = allSelected
-    ? (metrics.visitorsTrend ?? [])
-    : filteredProjects.reduce<{ date: string; value: number }[]>((acc, p) => {
-        const map = new Map(acc.map((d) => [d.date, d.value]));
-        for (const pt of p.visTrend) map.set(pt.date, (map.get(pt.date) ?? 0) + pt.value);
-        return Array.from(map.entries()).sort(([a], [b]) => a.localeCompare(b)).map(([date, value]) => ({ date, value }));
-      }, []);
+  const pageviewsTrend = allSelected ? current.pageviewsTrend : sumTrends((p) => p.pvTrend);
+  const sessionsTrend = allSelected ? current.sessionsTrend : sumTrends((p) => p.sessTrend);
+  const visitorsTrend = allSelected ? current.visitorsTrend : sumTrends((p) => p.visTrend);
+
+  const rangeLong = t(`range.${range}.long`);
+  const chartDescription = t("dashboard.chartDescription", {
+    bucket: t(`bucket.${current.bucket}`),
+    range: t(`range.${range}.inline`),
+  });
+  // The last bucket is today or this week, so it is still filling up.
+  const lastDate = current.pageviewsTrend.at(-1)?.date;
+  const tooltipLabel = (date: string) => {
+    const label =
+      current.bucket === "week"
+        ? t("dashboard.weekOf", { date: formatDate(date, locale) })
+        : formatDate(date, locale);
+    return date === lastDate ? `${label} · ${t("dashboard.inProgress")}` : label;
+  };
 
   const pvChartConfig = {
     value: { label: t("kpi.pageviews"), color: "var(--color-chart-1)" },
@@ -95,9 +110,10 @@ export function Dashboard({ metrics }: DashboardProps) {
   return (
     <div className="flex flex-col gap-8">
       {/* Filter bar */}
-      <div className="flex items-center gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-4">
         <ProjectFilter
-          projects={topProjects}
+          projects={filterProjects}
           selected={selectedProjects}
           onChange={setSelectedProjects}
         />
@@ -108,6 +124,8 @@ export function Dashboard({ metrics }: DashboardProps) {
               : t("dashboard.projectsSelectedPlural", { count: selectedProjects.length })}
           </span>
         )}
+        </div>
+        <RangeSelector value={range} onChange={setRange} />
       </div>
 
       {/* KPI Cards */}
@@ -120,7 +138,7 @@ export function Dashboard({ metrics }: DashboardProps) {
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <p className="text-xs text-muted-foreground">{allSelected ? t("kpi.last3Days") : t("kpi.last30Days")}</p>
+            <p className="text-xs text-muted-foreground">{rangeLong}</p>
           </CardContent>
         </Card>
         <Card>
@@ -131,7 +149,7 @@ export function Dashboard({ metrics }: DashboardProps) {
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <p className="text-xs text-muted-foreground">{allSelected ? t("kpi.last3Days") : t("kpi.last30Days")}</p>
+            <p className="text-xs text-muted-foreground">{rangeLong}</p>
           </CardContent>
         </Card>
         <Card>
@@ -142,7 +160,7 @@ export function Dashboard({ metrics }: DashboardProps) {
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <p className="text-xs text-muted-foreground">{allSelected ? t("kpi.last3Days") : t("kpi.last30Days")}</p>
+            <p className="text-xs text-muted-foreground">{rangeLong}</p>
           </CardContent>
         </Card>
       </div>
@@ -152,7 +170,7 @@ export function Dashboard({ metrics }: DashboardProps) {
         <CardHeader>
           <CardTitle>{t("dashboard.topProjects")}</CardTitle>
           <CardDescription>
-            {t("dashboard.topProjectsDescription")}
+            {t("dashboard.topProjectsDescription", { range: t(`range.${range}.inline`) })}
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -210,27 +228,33 @@ export function Dashboard({ metrics }: DashboardProps) {
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <TrendChart
           title={t("dashboard.pageviewsChart")}
-          description={t("dashboard.pageviewsChartDescription")}
+          description={chartDescription}
           data={pageviewsTrend}
           config={pvChartConfig}
           noDataLabel={t("dashboard.noData")}
           locale={locale}
+          bucket={current.bucket}
+          tooltipLabel={tooltipLabel}
         />
         <TrendChart
           title={t("dashboard.sessionsChart")}
-          description={t("dashboard.sessionsChartDescription")}
+          description={chartDescription}
           data={sessionsTrend}
           config={sessChartConfig}
           noDataLabel={t("dashboard.noData")}
           locale={locale}
+          bucket={current.bucket}
+          tooltipLabel={tooltipLabel}
         />
         <TrendChart
           title={t("dashboard.visitorsChart")}
-          description={t("dashboard.visitorsChartDescription")}
+          description={chartDescription}
           data={visitorsTrend}
           config={visChartConfig}
           noDataLabel={t("dashboard.noData")}
           locale={locale}
+          bucket={current.bucket}
+          tooltipLabel={tooltipLabel}
         />
       </div>
     </div>
@@ -244,14 +268,21 @@ function TrendChart({
   config,
   noDataLabel,
   locale,
+  bucket,
+  tooltipLabel,
 }: {
   title: string;
   description: string;
-  data: { date: string; value: number }[];
+  data: TrendPoint[];
   config: ChartConfig;
   noDataLabel: string;
   locale: string;
+  bucket: Bucket;
+  tooltipLabel: (date: string) => string;
 }) {
+  // Titles have spaces and accents, which break url(#...) references.
+  const gradientId = `fill-${React.useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
+
   return (
     <Card>
       <CardHeader className="pb-2">
@@ -265,9 +296,9 @@ function TrendChart({
           </div>
         ) : (
           <ChartContainer config={config} className="h-[200px] w-full">
-            <AreaChart data={data} margin={{ top: 4, right: 4, bottom: 0, left: 0 }}>
+            <AreaChart key={`${bucket}-${data.length}`} data={data} margin={{ top: 4, right: 4, bottom: 0, left: 0 }}>
               <defs>
-                <linearGradient id={`fill-${title}`} x1="0" y1="0" x2="0" y2="1">
+                <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
                   <stop offset="0%" stopColor="var(--color-value)" stopOpacity={0.3} />
                   <stop offset="100%" stopColor="var(--color-value)" stopOpacity={0.02} />
                 </linearGradient>
@@ -294,7 +325,7 @@ function TrendChart({
               <ChartTooltip
                 content={
                   <ChartTooltipContent
-                    labelFormatter={(label) => formatDate(String(label), locale)}
+                    labelFormatter={(label) => tooltipLabel(String(label))}
                   />
                 }
               />
@@ -302,7 +333,7 @@ function TrendChart({
                 dataKey="value"
                 type="monotone"
                 stroke="var(--color-value)"
-                fill={`url(#fill-${title})`}
+                fill={`url(#${gradientId})`}
                 strokeWidth={2}
               />
             </AreaChart>
